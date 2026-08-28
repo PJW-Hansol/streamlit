@@ -40,6 +40,7 @@ DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 RULES_FILE = os.path.join(DATA_DIR, "business_rules.json")
 PENDING_FILE = os.path.join(DATA_DIR, "qa_pending.json")   # 검수 대기 질의응답
 LEARNED_FILE = os.path.join(DATA_DIR, "qa_learned.json")   # 승인된 학습 질의응답
+STATS_FILE = os.path.join(DATA_DIR, "qa_stats.json")       # 질문 빈도 통계
 
 
 # --------------------------------------------------------------------------- #
@@ -125,6 +126,50 @@ def add_learned_to_store(vs, items=None):
             vs.add_documents(docs)
         except Exception:
             pass
+
+
+def _load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def bump_query_stat(question):
+    """질문 빈도를 집계 (예시 질문 자동 노출용)."""
+    key = " ".join(question.strip().split())
+    if not key:
+        return
+    stats = _load_json(STATS_FILE, {})
+    e = stats.get(key, {"question": question.strip(), "count": 0})
+    e["count"] = int(e.get("count", 0)) + 1
+    e["question"] = question.strip()
+    e["ts"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    stats[key] = e
+    _save_json_list(STATS_FILE, stats)
+
+
+def get_top_questions(default_examples, n=4):
+    """자주 묻는 질문(2회 이상)을 우선 반환하고, 부족하면 기본 예시로 채운다.
+
+    반환: [(질문, 빈도), ...]  (빈도>1 일 때만 배지 표시용)
+    """
+    stats = _load_json(STATS_FILE, {})
+    frequent = sorted(
+        [e for e in stats.values() if int(e.get("count", 0)) >= 2],
+        key=lambda e: e.get("count", 0),
+        reverse=True,
+    )
+    result = [(e["question"], int(e["count"])) for e in frequent[:n]]
+    seen = {q for q, _ in result}
+    for q in default_examples:
+        if len(result) >= n:
+            break
+        if q not in seen:
+            result.append((q, 1))
+            seen.add(q)
+    return result[:n]
 
 
 # --------------------------------------------------------------------------- #
@@ -784,6 +829,16 @@ PROMPT = PromptTemplate(
         "- 질문의 단어가 데이터에 그대로 없더라도, 의미가 비슷하거나 상위 "
         "개념(비품, 소모품, 사무용품 등)으로 매칭되는 항목이 있으면 그것을 "
         "근거로 안내하고, 어떤 항목을 참고했는지 밝히세요.\n"
+        "- 같은 '항목' 아래 여러 '세목'이 있을 때(예: 회의비→부서회의비/"
+        "임원업무추진비, 복리후생비→음식료대/식대보조 등)는, 각 세목의 "
+        "'세목개요'를 꼼꼼히 비교해 상황에 가장 정확히 맞는 세목 하나를 "
+        "고르세요. 대상(임원/부서/개인), 목적, 부서, 영업/비영업, 금액 기준 "
+        "등 세목을 가르는 조건을 근거로 판단하고, 왜 그 세목인지와 비슷하지만 "
+        "제외한 세목이 있으면 그 이유도 한 줄로 밝히세요.\n"
+        "- 답변에는 반드시 '항목'과 '세목'을 함께 명시하세요 "
+        "(예: 소모품비 > 일반사무용품 및 비품).\n"
+        "- 세목 판단에 필요한 정보가 부족하면(예: 임원용인지 부서용인지) "
+        "후보 세목을 나눠 제시하고, 어떤 정보가 있으면 확정되는지 되물으세요.\n"
         "- 확신이 낮으면 가장 가능성 높은 후보 1~3개를 이유와 함께 제시하세요.\n"
         "- 정말로 관련된 항목이 하나도 없을 때만 '해당 내용은 자료에서 찾지 "
         "못했습니다'라고 답하세요.\n"
@@ -906,7 +961,8 @@ def answer_question(question: str):
                 )
 
             # 1) 관련도 점수와 함께 넉넉히 검색 (LLM 컨텍스트는 넓게)
-            context_k = max(top_k, 12)
+            #    동일 항목의 여러 세목을 함께 확보하기 위해 넉넉히 가져온다.
+            context_k = max(top_k, 16)
             scored = st.session_state.vectorstore.similarity_search_with_relevance_scores(
                 search_query, k=context_k
             )
@@ -962,6 +1018,8 @@ def answer_question(question: str):
 
     # 질의응답을 검수 대기 목록에 기록 (관리자가 나중에 학습 여부 결정)
     log_pending_qa(question, answer, "관리자" if IS_ADMIN else "사용자")
+    # 질문 빈도 집계 (예시 질문 자동 노출용)
+    bump_query_stat(question)
 
 
 # --------------------------------------------------------------------------- #
@@ -977,11 +1035,17 @@ EXAMPLE_QUESTIONS = [
 
 def render_welcome():
     st.markdown("#### 👋 무엇을 도와드릴까요?")
-    st.caption("아래 예시를 눌러 시작하거나, 하단 입력창에 직접 질문하세요.")
+    tops = get_top_questions(EXAMPLE_QUESTIONS, n=4)  # [(질문, 빈도), ...]
+    has_frequent = any(c > 1 for _, c in tops)
+    if has_frequent:
+        st.caption("🔥 자주 묻는 질문이에요. 눌러서 시작하거나 하단에 직접 질문하세요.")
+    else:
+        st.caption("아래 예시를 눌러 시작하거나, 하단 입력창에 직접 질문하세요.")
     cols = st.columns(2)
-    for i, ex in enumerate(EXAMPLE_QUESTIONS):
-        if cols[i % 2].button(ex, key=f"ex_{i}", use_container_width=True):
-            st.session_state.pending_question = ex
+    for i, (q, c) in enumerate(tops):
+        label = f"{q}   ·  🔥 {c}회" if c > 1 else q
+        if cols[i % 2].button(label, key=f"ex_{i}", use_container_width=True):
+            st.session_state.pending_question = q
             st.rerun()
 
 
